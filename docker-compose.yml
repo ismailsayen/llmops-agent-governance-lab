@@ -46,8 +46,6 @@ services:
     image: ollama/ollama:latest
     container_name: llmops-ollama
     restart: unless-stopped
-    ports:
-      - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     environment:
@@ -64,15 +62,28 @@ services:
     restart: unless-stopped
     depends_on:
       - ollama
-    ports:
-      - "4000:4000"
+    environment:
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-}
     volumes:
       - ./config/litellm_config.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
-    deploy:
-      resources:
-        limits:
-          memory: 500m
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 500m
+
+  agent-api:
+      build: ./services/agent-api
+      container_name: llmops-agent-api
+      restart: unless-stopped
+      depends_on:
+        - litellm-proxy
+      ports:
+        - "8080:8080"
+      environment:
+        LITELLM_BASE_URL: ${LITELLM_BASE_URL:-http://litellm-proxy:4000}
+        LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
+        LITELLM_MODEL: ${LITELLM_MODEL:-local-small}
 
 volumes:
   postgres_data:
