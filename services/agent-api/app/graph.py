@@ -83,7 +83,6 @@ async def classify_intent_node(state:AgentState)->dict:
         intent = "auth_issue"
     else:
         intent = "general_it"
-    print(f"Classified intent: {intent} (raw: '{raw}')")
     return {"intent": intent}
 
 def _extract_ticket_candidate(message: str) -> str:
@@ -95,7 +94,6 @@ def _extract_ticket_candidate(message: str) -> str:
 def lookup_ticket_node(state: AgentState) -> dict[str, any]:
     candidate = _extract_ticket_candidate(state["message"])
     ticket = get_ticket(candidate)
-    print(f"Lookup ticket: {candidate} -> {ticket}")
     return {"ticket_data": ticket}
 
 def lookup_faq_node(state: AgentState) -> dict[str, any]:
@@ -114,8 +112,7 @@ def lookup_faq_node(state: AgentState) -> dict[str, any]:
         if score > 0:
                 scored_faqs.append((score, item))
     scored_faqs.sort(key=lambda x: x[0], reverse=True)
-    print(f"Lookup FAQ: {state['message']} -> {len(scored_faqs)} matches")
-    return {"faq_matches": [item for _, item in scored_faqs[:2]]}
+    return {"faq_matches": [item for _, item in scored_faqs[0:2]]}
 
 def route_after_intent(state: AgentState) -> Literal["lookup_ticket", "lookup_faq"]:
     if state["intent"] == "ticket_request":
