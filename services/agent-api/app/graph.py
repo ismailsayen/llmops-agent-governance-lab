@@ -1,10 +1,12 @@
 import httpx
+import re
 
 from .config import Config
 from typing import Literal, TypedDict
 from fastapi import HTTPException,APIRouter
 from langgraph.graph import StateGraph,START,END
 from pydantic import BaseModel, Field
+from utils.readData import get_faq_by_id, get_ticket, load_faq
 
 router = APIRouter(prefix="/graph")
 config = Config()
@@ -25,16 +27,18 @@ class AgentState(TypedDict):
     message: str
     model: str
     intent: IntentType
+    ticket_data: dict[str, any] | None
+    faq_matches: list[dict[str, str]]
     reply: str
 
 
-async def _chat_completion(model: str, system_prompt:str, user_prompt: str)->str:
+async def _chat_completion(model: str, system_prompt:str, user_prompt: str, temperature: float = 0.2)->str:
     headers ={"Content-Type": "application/json"}
     if config.LITELLM_MASTER_KEY:
         headers["Authorization"] = f"Bearer {config.LITELLM_MASTER_KEY}"
     body={
         "model": model,
-        "temperature":0.6,
+        "temperature": temperature,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
@@ -64,46 +68,110 @@ async def classify_intent_node(state:AgentState)->dict:
             "Classe le message en un seul mot parmi : auth_issue, ticket_request, general_it. "
             "Ne rédige aucune phrase, uniquement le mot exact."
         ),
-        user_prompt=state["message"]
+        user_prompt=state["message"],
+        temperature=0.0
     )
     
     normalized=raw.lower().strip().strip("`\"'.,;")
-    if "auth" in normalized or "mot de passe" in state["message"].lower():
-        intent: IntentType = "auth_issue"
-    elif "ticket" in normalized or "ticket" in state["message"].lower():
-        intent = "ticket_request"
+    msg_lower = state["message"].lower()
+    has_ticket_id = bool(re.search(r"\bT\d+-\d+\b", state["message"], re.IGNORECASE))
+    if has_ticket_id or "ticket" in normalized or "ticket" in msg_lower:
+        intent: IntentType = "ticket_request"
+    elif "auth" in normalized or any(k in msg_lower for k in ("mot de passe", "connexion", "compte", "login")):
+        intent = "auth_issue"
     else:
         intent = "general_it"
+
     return {"intent": intent}
 
-async def generate_reply_node(state:AgentState)->dict:
-    instructions_by_intent = {
-        "auth_issue": (
-            "Tu es un assistant Support IT. Donne une réponse courte, claire et prudente "
-            "pour un problème de compte/identifiant/mot de passe, en français."
-        ),
-        "ticket_request": (
-            "Tu es un assistant Support IT. Explique brièvement comment vérifier ou ouvrir un ticket "
-            "en demandant l'identifiant du ticket si besoin, en français."
-        ),
-        "general_it": (
-            "Tu es un assistant Support IT concis et clair. Réponds en français."
-        ),
-    }
-    system_prompt=instructions_by_intent[state["intent"]]
-    raw_reply = await _chat_completion(
+def _extract_ticket_candidate(message: str) -> str:
+    match = re.search(r"\b(T\d+-\d+)\b", message, re.IGNORECASE)
+    if match:
+        return match.group(1)
+    return message.strip()
+
+def lookup_ticket_node(state: AgentState) -> dict[str, any]:
+    candidate = _extract_ticket_candidate(state["message"])
+    ticket = get_ticket(candidate)
+    return {"ticket_data": ticket}
+
+def lookup_faq_node(state: AgentState) -> dict[str, any]:
+    # Si un ID FAQ explicite est mentionné (ex: FAQ-01)
+    id_match = re.search(r"\b(FAQ-[A-Za-z0-9_-]+)\b", state["message"], re.IGNORECASE)
+    if id_match:
+        by_id = get_faq_by_id(id_match.group(1))
+        if by_id:
+            return {"faq_matches": [by_id]}
+    faqs=load_faq()
+    words = [w for w in re.findall(r"\b\w+\b", state["message"].lower()) if len(w) > 2]
+    scored_faqs: list[tuple[int, dict[str, str]]] = []
+    for item in faqs:
+        haystack = f"{item.get('topic', '')} {item.get('keywords', '')} {item.get('answer', '')}".lower()
+        score = sum(1 for tok in words if tok in haystack)
+        if score > 0:
+                scored_faqs.append((score, item))
+    scored_faqs.sort(key=lambda x: x[0], reverse=True)
+    return {"faq_matches": [item for _, item in scored_faqs[:2]]}
+
+def route_after_intent(state: AgentState) -> Literal["lookup_ticket", "lookup_faq"]:
+    if state["intent"] == "ticket_request":
+        return "lookup_ticket"
+    return "lookup_faq"
+
+async def draft_reply_node(state: AgentState) -> dict[str, any]:
+    context:list[str] = []
+    if state.get("ticket_data"):
+        t = state["ticket_data"]
+        context.append(
+            f"Ticket trouvé -> ID: {t['id']}, Système: {t['system_id']}, Type: {t['type']}, "
+            f"Statut: {t['status']}, Priorité: {t['priority']}, Ouvert le: {t['opened']}, "
+            f"Heures de clôture: {t['hours_to_close']}h."
+        )
+    elif state["intent"]=="ticket_request":
+        context.append(
+            "Aucun ticket trouvé pour cet identifiant. Demande poliment l'identifiant exact du ticket (ex. Txx-xxx)."
+        )
+    if state.get("faq_matches"):
+        for faq in state["faq_matches"]:
+            context.append(
+                f"FAQ [{faq['id']}] ({faq['topic']}) : {faq['answer']}"
+            )
+    context_text = "\n".join(context) if context else "Aucune donnée interne trouvée."
+    system_prompt = (
+        "Tu es un assistant Support IT clair, précis et concis. Réponds en français. "
+        "Utilise uniquement les informations fournies dans le contexte interne quand elles sont pertinentes, "
+        "sans inventer de détails."
+    )
+    user_prompt = (
+        f"Question utilisateur : {state['message']}\n\n"
+        f"Contexte interne :\n{context_text}\n\n"
+        "Rédige une réponse utile et structurée."
+    )
+    
+    reply = await _chat_completion(
         model=state["model"],
         system_prompt=system_prompt,
-        user_prompt=state["message"]
+        user_prompt=user_prompt,
+        temperature=0.3
     )
-    return {"reply": raw_reply.strip()}
-
+    return {"reply": reply}
+    
+    
 graph_builder = StateGraph(AgentState)
 graph_builder.add_node("classify_intent", classify_intent_node)
-graph_builder.add_node("generate_reply", generate_reply_node)
+graph_builder.add_node("lookup_ticket", lookup_ticket_node)
+graph_builder.add_node("lookup_faq", lookup_faq_node)
+graph_builder.add_node("draft_reply", draft_reply_node)
 graph_builder.add_edge(START, "classify_intent")
-graph_builder.add_edge("classify_intent", "generate_reply")
-graph_builder.add_edge("generate_reply", END)
+graph_builder.add_conditional_edges("classify_intent",route_after_intent,
+                                        {
+                                            "lookup_ticket": "lookup_ticket",
+                                            "lookup_faq": "lookup_faq",
+                                        },
+                                    )
+graph_builder.add_edge("lookup_ticket", "draft_reply")
+graph_builder.add_edge("lookup_faq", "draft_reply")
+graph_builder.add_edge("draft_reply", END)
 agent_graph = graph_builder.compile()
 
 
@@ -117,6 +185,8 @@ async def chat(request: ChatRequest):
                 "message": request.message,
                 "model": selectedModel,
                 "intent": "general_it",  
+                "ticket_data": None,
+                "faq_matches": [],
                 "reply": ""
             }
         )    

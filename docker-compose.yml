@@ -84,6 +84,8 @@ services:
         LITELLM_BASE_URL: ${LITELLM_BASE_URL:-http://litellm-proxy:4000}
         LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
         LITELLM_MODEL: ${LITELLM_MODEL:-local-small}
+      volumes:
+        - ./data:/app/data
 
 volumes:
   postgres_data:
