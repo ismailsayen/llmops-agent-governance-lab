@@ -32,13 +32,14 @@ class AgentState(TypedDict):
     reply: str
 
 
-async def _chat_completion(model: str, system_prompt:str, user_prompt: str, temperature: float = 0.2)->str:
+async def _chat_completion(model: str, system_prompt:str, user_prompt: str, temperature: float = 0.2,max_tokens: int = 350,)->str:
     headers ={"Content-Type": "application/json"}
     if config.LITELLM_MASTER_KEY:
         headers["Authorization"] = f"Bearer {config.LITELLM_MASTER_KEY}"
     body={
         "model": model,
         "temperature": temperature,
+        "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
@@ -69,7 +70,8 @@ async def classify_intent_node(state:AgentState)->dict:
             "Ne rédige aucune phrase, uniquement le mot exact."
         ),
         user_prompt=state["message"],
-        temperature=0.0
+        temperature=0.0,
+        max_tokens=10
     )
     
     normalized=raw.lower().strip().strip("`\"'.,;")
@@ -81,7 +83,7 @@ async def classify_intent_node(state:AgentState)->dict:
         intent = "auth_issue"
     else:
         intent = "general_it"
-
+    print(f"Classified intent: {intent} (raw: '{raw}')")
     return {"intent": intent}
 
 def _extract_ticket_candidate(message: str) -> str:
@@ -93,6 +95,7 @@ def _extract_ticket_candidate(message: str) -> str:
 def lookup_ticket_node(state: AgentState) -> dict[str, any]:
     candidate = _extract_ticket_candidate(state["message"])
     ticket = get_ticket(candidate)
+    print(f"Lookup ticket: {candidate} -> {ticket}")
     return {"ticket_data": ticket}
 
 def lookup_faq_node(state: AgentState) -> dict[str, any]:
@@ -111,6 +114,7 @@ def lookup_faq_node(state: AgentState) -> dict[str, any]:
         if score > 0:
                 scored_faqs.append((score, item))
     scored_faqs.sort(key=lambda x: x[0], reverse=True)
+    print(f"Lookup FAQ: {state['message']} -> {len(scored_faqs)} matches")
     return {"faq_matches": [item for _, item in scored_faqs[:2]]}
 
 def route_after_intent(state: AgentState) -> Literal["lookup_ticket", "lookup_faq"]:
@@ -138,21 +142,24 @@ async def draft_reply_node(state: AgentState) -> dict[str, any]:
             )
     context_text = "\n".join(context) if context else "Aucune donnée interne trouvée."
     system_prompt = (
-        "Tu es un assistant Support IT clair, précis et concis. Réponds en français. "
-        "Utilise uniquement les informations fournies dans le contexte interne quand elles sont pertinentes, "
-        "sans inventer de détails."
+        "Tu es un assistant Support IT strictement factuel et concis. Réponds en français.\n"
+        "Règles impératives :\n"
+        "1. Utilise UNIQUEMENT les informations du contexte interne fourni.\n"
+        "2. N'invente aucun exemple, définition ou étape absente du contexte.\n"
+        "3. Ne répète jamais la même information et n'ajoute pas de phrase de conclusion générique."
     )
     user_prompt = (
         f"Question utilisateur : {state['message']}\n\n"
         f"Contexte interne :\n{context_text}\n\n"
-        "Rédige une réponse utile et structurée."
+        "Donne une réponse courte, directe et sans répétition."
     )
     
     reply = await _chat_completion(
         model=state["model"],
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        temperature=0.3
+        temperature=0.0,
+        max_tokens=350
     )
     return {"reply": reply}
     
